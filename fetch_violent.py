@@ -38,28 +38,29 @@ def fetch(where="1=1"):
 
 
 def main():
-    # First pass: discover the exact geography label for the citywide row
-    # rather than trusting a hardcoded string.
     probe = fetch("OFFENSE_DESCRIPTION='Violent Crime'")
     if probe.empty:
         sys.exit("No rows returned. Check the endpoint and field names.")
 
-    geos = sorted(probe["GEOGRAPHY"].dropna().unique())
-    print("Geography values found:")
-    for g in geos:
-        print("  -", g)
+    probe["OFFENSE_COUNT"] = pd.to_numeric(probe["OFFENSE_COUNT"], errors="coerce")
 
-    citywide = next((g for g in geos if "jurisdiction" in g.lower()), None)
-    if citywide is None:
-        sys.exit("Could not identify the citywide geography row. Edit the filter by hand.")
+    # Rank every geography by total offense count. The citywide row is the
+    # largest by a wide margin; the numbered NPAs are small.
+    totals = (probe.groupby("GEOGRAPHY")["OFFENSE_COUNT"].sum()
+              .sort_values(ascending=False))
+
+    print("Top geographies by total violent offenses:")
+    for geo, total in totals.head(10).items():
+        print(f"  {geo!r:35} {total:,.0f}")
+
+    citywide = totals.index[0]
+    print(f"\nUsing geography: {citywide!r}")
 
     df = probe[probe["GEOGRAPHY"] == citywide].copy()
-    df["OFFENSE_COUNT"] = pd.to_numeric(df["OFFENSE_COUNT"], errors="coerce")
     df = df.sort_values(["CALENDAR_YEAR", "CALENDAR_MONTH"])
     df.to_csv(OUT, index=False)
 
     print(f"\nWrote {len(df)} rows to {OUT.name}")
-    print(f"Geography used: {citywide}")
     print(df.tail(12).to_string(index=False))
 
 
