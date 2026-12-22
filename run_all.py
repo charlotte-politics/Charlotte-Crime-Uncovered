@@ -14,7 +14,7 @@ HERE = Path(__file__).parent
 
 STEPS = [
     ("fetch_violent.py", None),
-    ("fetch_incidents.py", "incidents.csv"),
+    ("fetch_incidents.py", None),
     ("fetch_homicide.py", None),
     ("analyze.py", "violent_crime.csv"),
     ("report.py", "analysis_summary.csv"),
