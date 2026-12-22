@@ -52,9 +52,7 @@ def main():
     args = ap.parse_args()
 
     year = args.since[:4]
-    where = (f"YEAR >= '{year}' "
-             "AND HIGHEST_NIBRS_CODE NOT LIKE '8%' "
-             "AND CLEARANCE_STATUS <> 'Unfounded'")
+    where = f"YEAR >= '{year}' AND HIGHEST_NIBRS_CODE NOT LIKE '8%'"
     if args.until:
         where += f" AND YEAR <= '{args.until[:4]}'"
 
@@ -67,6 +65,9 @@ def main():
     df = df[df["DATE_REPORTED"] >= pd.Timestamp(args.since)]
     if args.until:
         df = df[df["DATE_REPORTED"] <= pd.Timestamp(args.until)]
+
+    if "CLEARANCE_STATUS" in df.columns:
+        df = df[df["CLEARANCE_STATUS"].astype(str).str.lower() != "unfounded"]
 
     df = df.sort_values("DATE_REPORTED")
     df.to_csv(OUT, index=False)
