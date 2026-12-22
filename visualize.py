@@ -166,9 +166,4 @@ def main():
             print("\nTop streets:")
             print(streets.head(10).to_string(index=False))
         if not blocks.empty:
-            print("\nTop addresses (block level):")
-            print(blocks.head(10).to_string(index=False))
-
-
-if __name__ == "__main__":
-    main()
+            print("\nT
