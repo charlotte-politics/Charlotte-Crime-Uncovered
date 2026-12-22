@@ -57,9 +57,8 @@ def load_homicides():
 
 
 def build_rows(inc):
-    cols = ["DATE_REPORTED", "LOCATION", "CMPD_PATROL_DIVISION", "PLACE_TYPE_DESCRIPTION",
-            "CLEARANCE_STATUS", "HIGHEST_NIBRS_DESCRIPTION", "LATITUDE_PUBLIC",
-            "LONGITUDE_PUBLIC"]
+    cols = ["DATE_REPORTED", "LOCATION", "CMPD_PATROL_DIVISION",
+            "CLEARANCE_STATUS", "LATITUDE_PUBLIC", "LONGITUDE_PUBLIC"]
     keep = [c for c in cols if c in inc.columns]
     cat_cols = [c for c in inc.columns if c.startswith("cat_")]
     place_cols = [c for c in inc.columns if c.startswith("place_")]
@@ -68,10 +67,10 @@ def build_rows(inc):
     d = inc[keep].copy()
     d["DATE_REPORTED"] = d["DATE_REPORTED"].dt.strftime("%Y-%m-%d")
     for c in cat_cols + place_cols:
-        d[c] = d[c].astype(bool)
+        d[c] = d[c].astype(int)
     for c in ("LATITUDE_PUBLIC", "LONGITUDE_PUBLIC"):
         if c in d.columns:
-            d[c] = d[c].round(5)
+            d[c] = d[c].round(4)
     d = d.fillna("")
     return d.to_dict(orient="records")
 
@@ -336,7 +335,7 @@ function draw() {
     lat: pts.map(r => r.LATITUDE_PUBLIC), lon: pts.map(r => r.LONGITUDE_PUBLIC),
     type: "scattermap", mode: "markers",
     marker: {size: 4, opacity: 0.45, color: "#C0392B"},
-    text: pts.map(r => (r.HIGHEST_NIBRS_DESCRIPTION||"") + "<br>" + (r.LOCATION||"")),
+    text: pts.map(r => (r.LOCATION||"")),
     hoverinfo: "text", name: "Incidents"
   }], {
     margin: {l:0,r:0,t:0,b:0},
