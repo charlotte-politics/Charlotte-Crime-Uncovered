@@ -61,7 +61,13 @@ def main():
     if df.empty:
         sys.exit("No rows returned. Check the endpoint and field names.")
 
-    df["DATE_REPORTED"] = pd.to_datetime(df["DATE_REPORTED"], errors="coerce")
+    print("Raw DATE_REPORTED sample:", df["DATE_REPORTED"].head(3).tolist())
+    df["DATE_REPORTED"] = pd.to_datetime(df["DATE_REPORTED"], errors="coerce", unit="ms")
+    print("null dates:", int(df["DATE_REPORTED"].isna().sum()), "of", len(df))
+
+    if df["DATE_REPORTED"].isna().all():
+        df["DATE_REPORTED"] = pd.to_datetime(df["DATE_REPORTED"], errors="coerce")
+
     df = df[df["DATE_REPORTED"] >= pd.Timestamp(args.since)]
     if args.until:
         df = df[df["DATE_REPORTED"] <= pd.Timestamp(args.until)]
