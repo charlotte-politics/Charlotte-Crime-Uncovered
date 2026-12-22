@@ -1,14 +1,11 @@
 """Fetch extra neighborhood datasets for the dashboard.
 
 Writes next to this script:
-  npa_311.csv            NPA, request type, count (311 requests since --since)
-  npa_context.csv        NPA plus Quality of Life variables (income, poverty, ...)
-  npa_violent_crime.csv  CMPD Violent Crime table (raw, aggregate by NPA)
-  npa_violent_attr.csv   CMPD Violent Crime Attribute table (raw, aggregate)
+  npa_311.csv            NPA, request type, count since --since
+  npa_context.csv        NPA plus Quality of Life variables
+  npa_violent_crime.csv  CMPD Violent Crime table (raw), if found
+  npa_violent_attr.csv   CMPD Violent Crime Attribute table (raw), if found
 
-No API key required.
-
-Usage:
     python fetch_extras.py --since 2025-01-01
 """
 
@@ -26,8 +23,9 @@ ROOT = "https://gis.charlottenc.gov/arcgis/rest/services"
 QOL = ROOT + "/QOL/Quality_of_Life_Latest_Profile_Data/MapServer"
 S311 = ROOT + "/ODP/ServiceRequests311/MapServer/0"
 
-QOL_WANTS = ["income", "poverty", "vacan", "bachelor", "education",
-             "canopy", "unemploy", "owner", "rent"]
+QOL_NAMES = ["Household Income", "Vacant Land", "Education Level Bachelor Degree",
+             "Tree Canopy", "Home Ownership", "Rental Cost", "Housing Code Violations",
+             "Student Absenteeism", "311 Requests", "Crime - Violent"]
 NUMERIC = ("esriFieldTypeDouble", "esriFieldTypeInteger",
            "esriFieldTypeSmallInteger", "esriFieldTypeSingle")
 
@@ -38,21 +36,22 @@ def get_json(url, **params):
     r.raise_for_status()
     payload = r.json()
     if "error" in payload:
-        sys.exit(f"ArcGIS error at {url}: {payload['error']}")
+        raise RuntimeError(f"ArcGIS error at {url}: {payload['error']}")
     return payload
 
 
 def query_all(url, **params):
     rows, offset = [], 0
     while True:
-        p = dict(where="1=1", outFields="*", returnGeometry="false",
-                 resultOffset=offset, resultRecordCount=2000)
+        p = dict(where="1=1", outFields="*", returnGeometry="false", resultOffset=offset)
         p.update(params)
-        batch = get_json(url + "/query", **p).get("features", [])
+        payload = get_json(url + "/query", **p)
+        batch = payload.get("features", [])
         rows += [f["attributes"] for f in batch]
-        if len(batch) < 2000:
+        if not batch or not payload.get("exceededTransferLimit"):
             return pd.DataFrame(rows)
-        offset += 2000
+        offset += len(batch)
+        print(f"  {len(rows)} rows...", end="\r")
 
 
 def year_of(name):
@@ -73,24 +72,28 @@ def pick_qol_fields(fields):
 
 def fetch_context():
     print("\nQuality of Life variables...")
-    layers = get_json(QOL)["layers"]
-    print("  layers available:", "; ".join(l["name"] for l in layers))
+    layers = {l["name"].lower(): l for l in get_json(QOL)["layers"]}
     merged = None
-    for lyr in layers:
-        name = lyr["name"]
-        low = name.lower()
-        if "race" in low or not any(w in low for w in QOL_WANTS):
+    for name in QOL_NAMES:
+        lyr = layers.get(name.lower())
+        if not lyr:
+            print(f"  {name}: not in service")
             continue
-        meta = get_json(f"{QOL}/{lyr['id']}")
-        npa, val = pick_qol_fields(meta.get("fields", []))
-        if not npa:
+        try:
+            url = f"{QOL}/{lyr['id']}"
+            npa, val = pick_qol_fields(get_json(url).get("fields") or [])
+            if not npa:
+                print(f"  {name}: no usable fields")
+                continue
+            df = query_all(url, outFields=f"{npa},{val}")
+        except Exception as e:
+            print(f"  {name}: failed ({e})")
             continue
-        df = query_all(f"{QOL}/{lyr['id']}", outFields=f"{npa},{val}")
         df = df.rename(columns={npa: "NPA", val: name}).drop_duplicates("NPA")
         print(f"  {name}: layer {lyr['id']}, value={val}, {len(df)} rows")
         merged = df if merged is None else merged.merge(df, on="NPA", how="outer")
     if merged is None:
-        print("  No matching layers. Send me the layer list above.")
+        print("  Nothing fetched.")
         return
     merged.sort_values("NPA").to_csv(HERE / "npa_context.csv", index=False)
     print(f"  Wrote npa_context.csv ({len(merged)} neighborhoods, {merged.shape[1]-1} variables)")
@@ -98,29 +101,31 @@ def fetch_context():
 
 def fetch_311(since):
     print("\n311 service requests...")
-    meta = get_json(S311)
-    fields = meta["fields"]
-    names = {f["name"].lower(): f["name"] for f in fields}
-    npa = next((names[n] for n in names if n == "npa" or n.endswith("_npa") or "npa" in n), None)
-    typ = next((names[n] for n in names if n in ("request_type", "type", "service_type")), None) \
-        or next((names[n] for n in names if "type" in n and "code" not in n), None)
-    dates = [f["name"] for f in fields if f["type"] == "esriFieldTypeDate"]
-    date = next((d for d in dates if re.search("creat|open|request|receiv", d, re.I)), None) \
-        or (dates[0] if dates else None)
+    fields = get_json(S311)["fields"]
+    names = {f["name"].upper(): f["name"] for f in fields}
+    npa = names.get("NEIGHBORHOOD_PROFILE_AREA") or next(
+        (v for k, v in names.items() if "NPA" in k or "PROFILE_AREA" in k), None)
+    typ = names.get("REQUEST_TYPE")
+    date = names.get("RECEIVED_DATE")
+    oid = names.get("OBJECTID", "OBJECTID")
     print(f"  fields: npa={npa}, type={typ}, date={date}")
     if not (npa and typ and date):
-        sys.exit("  Could not pick fields. Fields: " + ", ".join(f["name"] for f in fields))
-
-    stats = json.dumps([{"statisticType": "count", "onStatisticField": npa,
+        print("  Could not pick fields: " + ", ".join(f["name"] for f in fields))
+        return
+    stats = json.dumps([{"statisticType": "count", "onStatisticField": oid,
                          "outStatisticFieldName": "n"}])
     df = query_all(S311,
                    where=f"{date} >= timestamp '{since} 00:00:00'",
-                   outFields="*", groupByFieldsForStatistics=f"{npa},{typ}",
-                   outStatistics=stats, resultOffset=0, resultRecordCount=32000)
+                   outFields=f"{npa},{typ}",
+                   groupByFieldsForStatistics=f"{npa},{typ}",
+                   outStatistics=stats,
+                   orderByFields=f"{npa},{typ}")
     if df.empty:
-        sys.exit("  No 311 rows returned.")
+        print("  No 311 rows returned.")
+        return
     df = df.rename(columns={npa: "NPA", typ: "Type", "n": "Count"})
     df = df[["NPA", "Type", "Count"]].dropna(subset=["NPA"])
+    print("  sample NPA values:", df["NPA"].astype(str).drop_duplicates().head(6).tolist())
     df.to_csv(HERE / "npa_311.csv", index=False)
     print(f"  Wrote npa_311.csv: {len(df)} NPA/type rows, {int(df['Count'].sum()):,} requests since {since}")
 
@@ -128,8 +133,7 @@ def fetch_311(since):
 def find_services():
     out = []
     top = get_json(ROOT)
-    folders = [""] + top.get("folders", [])
-    for folder in folders:
+    for folder in [""] + top.get("folders", []):
         base = f"{ROOT}/{folder}" if folder else ROOT
         for s in get_json(base).get("services", []):
             if s["type"] in ("MapServer", "FeatureServer"):
@@ -138,44 +142,41 @@ def find_services():
 
 
 def fetch_violent():
-    print("\nCMPD Violent Crime tables...")
-    wanted = {"npa_violent_crime.csv": re.compile(r"violent.?crime(?!.*attr)", re.I),
-              "npa_violent_attr.csv": re.compile(r"violent.?crime.?attr", re.I)}
-    done = set()
-    for svc in find_services():
-        if len(done) == 2:
-            break
-        if not re.search("violent", svc, re.I):
-            continue
+    print("\nCMPD violent crime tables...")
+    services = find_services()
+    short = lambda s: s.split("/services/")[1]
+    print("  crime-related services: " + (", ".join(
+        short(s) for s in services if re.search("crime|cmpd|violent|incident", s, re.I)) or "none"))
+    for svc in [s for s in services if re.search("violent", s, re.I)]:
         meta = get_json(svc)
-        for item in meta.get("layers", []) + meta.get("tables", []):
-            full = f"{svc}/{item['id']}"
-            label = svc.split("/services/")[1] + " / " + item["name"]
-            for fname, pat in wanted.items():
-                if fname in done:
-                    continue
-                if pat.search(svc) or pat.search(item["name"]):
-                    df = query_all(full)
-                    if df.empty:
-                        continue
-                    df.to_csv(HERE / fname, index=False)
-                    done.add(fname)
-                    print(f"  {fname}: {label}, {len(df)} rows")
-                    print("    columns: " + ", ".join(df.columns))
-    for fname in wanted:
-        if fname not in done:
-            print(f"  {fname}: not found")
+        items = (meta.get("layers") or []) + (meta.get("tables") or [])
+        print(f"  {short(svc)} items: " + (", ".join(f"{i['id']}:{i['name']}" for i in items) or "none"))
+        fname = "npa_violent_attr.csv" if "attr" in svc.lower() else "npa_violent_crime.csv"
+        for it in items:
+            if "boundary" in it["name"].lower():
+                continue
+            try:
+                df = query_all(f"{svc}/{it['id']}")
+            except Exception as e:
+                print(f"    {it['name']}: failed ({e})")
+                continue
+            if df.empty:
+                continue
+            df.to_csv(HERE / fname, index=False)
+            print(f"    {fname}: {it['name']}, {len(df)} rows")
+            print("    columns: " + ", ".join(df.columns))
+            break
+        else:
+            print("    only boundary layers here, no data table")
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--since", default="2025-01-01", help="YYYY-MM-DD for 311 requests")
     args = ap.parse_args()
-    for step in (lambda: fetch_context(), lambda: fetch_311(args.since), fetch_violent):
+    for step in (fetch_context, lambda: fetch_311(args.since), fetch_violent):
         try:
             step()
-        except SystemExit as e:
-            print(e)
         except Exception as e:
             print("  failed:", e)
 
