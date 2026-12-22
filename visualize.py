@@ -65,7 +65,7 @@ def make_map(inc):
     if "LOCATION" in pts.columns:
         hover = hover + "<br>" + pts["LOCATION"].astype(str)
 
-    fig = go.Figure(go.Scattermapbox(
+    fig = go.Figure(go.Scattermap(
         lat=pts["LATITUDE_PUBLIC"], lon=pts["LONGITUDE_PUBLIC"],
         mode="markers",
         marker=dict(size=4, opacity=0.5, color="#C0392B"),
@@ -76,7 +76,7 @@ def make_map(inc):
     fig.update_layout(
         title="Incident map (hotspots)",
         height=800,
-        mapbox=dict(
+        map=dict(
             style="carto-positron",
             center=dict(lat=35.2271, lon=-80.8431),
             zoom=10,
