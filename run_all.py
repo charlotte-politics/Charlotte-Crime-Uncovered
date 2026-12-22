@@ -15,7 +15,6 @@ STEPS = [
     ("fetch_incidents.py", "incidents.csv"),
     ("fetch_homicide.py", None),
     ("fetch_demographics.py", None),
-    ("fetch_fbi.py", None),
     ("analyze.py", "violent_crime.csv"),
     ("report.py", "analysis_summary.csv"),
     ("patterns.py", "incidents.csv"),
