@@ -16,7 +16,7 @@ import requests
 
 ENDPOINT = "https://gis.charlottenc.gov/arcgis/rest/services/CMPD/CMPDIncidents/MapServer/0/query"
 FIELDS = ("YEAR,DATE_REPORTED,DATE_INCIDENT_BEGAN,CMPD_PATROL_DIVISION,NPA,"
-          "LATITUDE_PUBLIC,LONGITUDE_PUBLIC,CLEARANCE_STATUS,"
+          "LOCATION,LATITUDE_PUBLIC,LONGITUDE_PUBLIC,CLEARANCE_STATUS,"
           "HIGHEST_NIBRS_CODE,HIGHEST_NIBRS_DESCRIPTION")
 PAGE = 2000
 OUT = Path(__file__).with_name("incidents.csv")
@@ -51,8 +51,6 @@ def main():
     ap.add_argument("--until", default=None, help="YYYY-MM-DD, inclusive (optional)")
     args = ap.parse_args()
 
-    # Date fields in this layer are strings; compare on the YEAR field first
-    # and refine on DATE_REPORTED where present.
     year = args.since[:4]
     where = (f"YEAR >= '{year}' "
              "AND HIGHEST_NIBRS_CODE NOT LIKE '8%' "
