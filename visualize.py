@@ -1,175 +1,398 @@
-"""Build dashboard.html: a hotspot map plus the trends a citizen cares about."""
+"""Build dashboard.html: an interactive crime dashboard for Charlotte.
 
+Reads incidents_tagged.csv (from tags.py) and homicide.csv (from fetch_homicide.py).
+Filters run in the browser, so the page needs no server.
+
+Run after tags.py and fetch_homicide.py.
+"""
+
+import json
 from pathlib import Path
 
 import pandas as pd
-import plotly.graph_objects as go
-from plotly.subplots import make_subplots
 
 HERE = Path(__file__).parent
 OUT = HERE / "dashboard.html"
 
-NON_CRIMINAL_PREFIX = "8"
-TOP_N = 25
+GUN_WORDS = ["HANDGUN", "FIREARM", "RIFLE", "SHOTGUN", "GUN", "PISTOL", "REVOLVER"]
+KNIFE_WORDS = ["KNIFE", "CUTTING"]
+
+
+def weapon_group(value):
+    v = str(value).upper()
+    if any(w in v for w in GUN_WORDS):
+        return "Gun"
+    if any(w in v for w in KNIFE_WORDS):
+        return "Knife"
+    if not v or v == "NAN":
+        return "Unknown"
+    return "Other"
 
 
 def load_incidents():
-    path = HERE / "incidents.csv"
+    path = HERE / "incidents_tagged.csv"
+    if not path.exists():
+        path = HERE / "incidents.csv"
     if not path.exists():
         return None
     df = pd.read_csv(path, low_memory=False)
-    if "HIGHEST_NIBRS_CODE" in df.columns:
-        df = df[~df["HIGHEST_NIBRS_CODE"].astype(str).str.startswith(NON_CRIMINAL_PREFIX)]
-    if "DATE_REPORTED" in df.columns:
-        df["DATE_REPORTED"] = pd.to_datetime(df["DATE_REPORTED"], errors="coerce")
+    df["DATE_REPORTED"] = pd.to_datetime(df["DATE_REPORTED"], errors="coerce")
+    df = df.dropna(subset=["DATE_REPORTED"])
     for col in ("LATITUDE_PUBLIC", "LONGITUDE_PUBLIC"):
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
     return df
 
 
-def street_name(series):
-    s = series.astype(str).str.upper().str.strip()
-    s = s[s.ne("") & s.ne("NAN") & s.ne("NONE")]
-    return s.str.replace(r"^\d+\s+", "", regex=True)
-
-
-def top_streets(df, n=TOP_N):
-    if "LOCATION" not in df.columns:
-        return pd.DataFrame()
-    counts = street_name(df["LOCATION"]).value_counts().head(n)
-    out = counts.reset_index()
-    out.columns = ["street", "incidents"]
-    return out
-
-
-def block_hotspots(df, n=TOP_N):
-    if "LOCATION" not in df.columns:
-        return pd.DataFrame()
-    s = df["LOCATION"].astype(str).str.upper().str.strip()
-    s = s[s.ne("") & s.ne("NAN") & s.ne("NONE")]
-    counts = s.value_counts().head(n)
-    out = counts.reset_index()
-    out.columns = ["address", "incidents"]
-    return out
-
-
-def make_map(inc):
-    pts = inc.dropna(subset=["LATITUDE_PUBLIC", "LONGITUDE_PUBLIC"])
-    pts = pts[pts["LATITUDE_PUBLIC"].between(35.0, 35.5)
-              & pts["LONGITUDE_PUBLIC"].between(-81.1, -80.5)]
-    if pts.empty:
+def load_homicides():
+    path = HERE / "homicide.csv"
+    if not path.exists():
         return None
+    df = pd.read_csv(path, low_memory=False)
+    if "DATE_REPORTED" in df.columns:
+        df["DATE_REPORTED"] = pd.to_datetime(df["DATE_REPORTED"], errors="coerce")
+    if "WEAPON" in df.columns:
+        df["weapon_group"] = df["WEAPON"].map(weapon_group)
+    return df
 
-    hover = pts.get("HIGHEST_NIBRS_DESCRIPTION", pd.Series([""] * len(pts))).astype(str)
-    if "LOCATION" in pts.columns:
-        hover = hover + "<br>" + pts["LOCATION"].astype(str)
 
-    fig = go.Figure(go.Scattermap(
-        lat=pts["LATITUDE_PUBLIC"], lon=pts["LONGITUDE_PUBLIC"],
-        mode="markers",
-        marker=dict(size=4, opacity=0.5, color="#C0392B"),
-        text=hover,
-        hoverinfo="text",
-        name="Incidents",
-    ))
-    fig.update_layout(
-        title="Incident map (hotspots)",
-        height=800,
-        map=dict(
-            style="carto-positron",
-            center=dict(lat=35.2271, lon=-80.8431),
-            zoom=10,
-        ),
-        margin=dict(l=0, r=0, t=40, b=0),
-    )
-    return fig
+def build_rows(inc):
+    cols = ["DATE_REPORTED", "LOCATION", "CMPD_PATROL_DIVISION", "PLACE_TYPE_DESCRIPTION",
+            "CLEARANCE_STATUS", "HIGHEST_NIBRS_DESCRIPTION", "LATITUDE_PUBLIC",
+            "LONGITUDE_PUBLIC"]
+    keep = [c for c in cols if c in inc.columns]
+    cat_cols = [c for c in inc.columns if c.startswith("cat_")]
+    place_cols = [c for c in inc.columns if c.startswith("place_")]
+    keep += cat_cols + place_cols
+
+    d = inc[keep].copy()
+    d["DATE_REPORTED"] = d["DATE_REPORTED"].dt.strftime("%Y-%m-%d")
+    for c in cat_cols + place_cols:
+        d[c] = d[c].astype(bool)
+    for c in ("LATITUDE_PUBLIC", "LONGITUDE_PUBLIC"):
+        if c in d.columns:
+            d[c] = d[c].round(5)
+    d = d.fillna("")
+    return d.to_dict(orient="records")
+
+
+def build_homicide_rows(hom):
+    if hom is None:
+        return []
+    cols = ["DATE_REPORTED", "WEAPON", "weapon_group", "IPV", "CLEARANCE_STATUS",
+            "CORRIDOR", "CMPD_PATROL_DIVISION", "LATITUDE_PUBLIC", "LONGITUDE_PUBLIC"]
+    keep = [c for c in cols if c in hom.columns]
+    d = hom[keep].copy()
+    if "DATE_REPORTED" in d.columns:
+        d["DATE_REPORTED"] = d["DATE_REPORTED"].dt.strftime("%Y-%m-%d")
+    d = d.fillna("")
+    return d.to_dict(orient="records")
+
+
+TEMPLATE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Charlotte Crime Uncovered</title>
+<script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+<style>
+  :root { --ink:#1b1f24; --muted:#5b6570; --line:#e3e7ec; --accent:#1F3864; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+         color:var(--ink); background:#f6f8fa; }
+  header { background:var(--accent); color:#fff; padding:20px 28px; }
+  header h1 { margin:0; font-size:22px; font-weight:600; letter-spacing:-.2px; }
+  header p { margin:6px 0 0; font-size:13px; opacity:.85; }
+  .wrap { max-width:1400px; margin:0 auto; padding:20px 28px 60px; }
+  .filters { display:flex; flex-wrap:wrap; gap:14px; background:#fff; border:1px solid var(--line);
+             border-radius:10px; padding:16px 18px; margin-bottom:18px; align-items:flex-end; }
+  .filters label { display:flex; flex-direction:column; font-size:12px; color:var(--muted);
+                   gap:5px; text-transform:uppercase; letter-spacing:.4px; }
+  select, input[type=date] { font-size:14px; padding:7px 9px; border:1px solid var(--line);
+                             border-radius:6px; background:#fff; color:var(--ink); min-width:150px; }
+  button { font-size:14px; padding:8px 14px; border:0; border-radius:6px; background:var(--accent);
+           color:#fff; cursor:pointer; }
+  button.ghost { background:#fff; color:var(--accent); border:1px solid var(--line); }
+  .kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:14px; margin-bottom:18px; }
+  .kpi { background:#fff; border:1px solid var(--line); border-radius:10px; padding:14px 16px; }
+  .kpi .n { font-size:26px; font-weight:600; letter-spacing:-.5px; }
+  .kpi .l { font-size:12px; color:var(--muted); text-transform:uppercase; letter-spacing:.4px; margin-top:3px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:10px; padding:6px 6px 2px; margin-bottom:18px; }
+  .card h2 { font-size:15px; margin:12px 14px 2px; font-weight:600; }
+  .card .note { font-size:12px; color:var(--muted); margin:0 14px 6px; }
+  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:18px; }
+  @media (max-width:900px) { .grid2 { grid-template-columns:1fr; } }
+  .chart { width:100%; height:340px; }
+  .chart.tall { height:420px; }
+  .chart.map { height:520px; }
+  footer { font-size:12px; color:var(--muted); padding:0 28px 40px; max-width:1400px; margin:0 auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Charlotte Crime Uncovered</h1>
+  <p>Incidents reported to CMPD, with homicide weapon and intimate-partner detail from the homicide layer.</p>
+</header>
+
+<div class="wrap">
+  <div class="filters">
+    <label>Category
+      <select id="fCat"><option value="">All categories</option></select>
+    </label>
+    <label>Place type
+      <select id="fPlace"><option value="">All places</option></select>
+    </label>
+    <label>Patrol division
+      <select id="fDiv"><option value="">All divisions</option></select>
+    </label>
+    <label>From
+      <input type="date" id="fFrom">
+    </label>
+    <label>To
+      <input type="date" id="fTo">
+    </label>
+    <button id="reset" class="ghost">Reset</button>
+  </div>
+
+  <div class="kpis">
+    <div class="kpi"><div class="n" id="kCount">–</div><div class="l">Incidents in view</div></div>
+    <div class="kpi"><div class="n" id="kTopCat">–</div><div class="l">Top category</div></div>
+    <div class="kpi"><div class="n" id="kTopStreet">–</div><div class="l">Top street</div></div>
+    <div class="kpi"><div class="n" id="kOpen">–</div><div class="l">Share still open</div></div>
+  </div>
+
+  <div class="card">
+    <h2>Incident map</h2>
+    <p class="note">Points are incident locations. Zoom in to see street-level clusters.</p>
+    <div id="map" class="chart map"></div>
+  </div>
+
+  <div class="grid2">
+    <div class="card">
+      <h2>Incidents by month</h2>
+      <p class="note">Counts in the current filter.</p>
+      <div id="cMonth" class="chart"></div>
+    </div>
+    <div class="card">
+      <h2>Incidents by hour of day</h2>
+      <p class="note">When reports were taken.</p>
+      <div id="cHour" class="chart"></div>
+    </div>
+  </div>
+
+  <div class="grid2">
+    <div class="card">
+      <h2>Top streets</h2>
+      <p class="note">Street name with the house number removed.</p>
+      <div id="cStreet" class="chart tall"></div>
+    </div>
+    <div class="card">
+      <h2>Top categories</h2>
+      <p class="note">An incident can sit in more than one category.</p>
+      <div id="cCat" class="chart tall"></div>
+    </div>
+  </div>
+
+  <div class="grid2">
+    <div class="card">
+      <h2>Homicides by weapon</h2>
+      <p class="note">From the homicide layer, 2015 onward. Gun includes handgun, firearm, rifle and shotgun.</p>
+      <div id="cWeapon" class="chart"></div>
+    </div>
+    <div class="card">
+      <h2>Homicides by clearance</h2>
+      <p class="note">Cleared by arrest versus still open.</p>
+      <div id="cClear" class="chart"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Homicides by year</h2>
+    <p class="note">Counts from the homicide layer. Intimate-partner cases shown separately.</p>
+    <div id="cHomYear" class="chart"></div>
+  </div>
+</div>
+
+<footer>
+  Sources: CMPD incidents and homicide layers via the City of Charlotte ArcGIS service.
+  Categories are derived from the NIBRS description, so an incident may count in more than one.
+  The incidents layer carries no weapon or domestic field; weapon and intimate-partner detail comes
+  from the homicide layer only.
+</footer>
+
+<script>
+const INC = __INC__;
+const HOM = __HOM__;
+
+const CATS = ["cat_Violent","cat_Property","cat_Vehicle","cat_Drugs","cat_Weapons",
+              "cat_Disorder","cat_Sex Offenses","cat_Family / Domestic"];
+const PLACES = ["place_Retail","place_Residence","place_Street","place_School","place_Transit"];
+
+const $ = id => document.getElementById(id);
+
+function uniq(arr) {
+  return [...new Set(arr)].filter(v => v !== "" && v !== null && v !== undefined).sort();
+}
+
+function fillSelect(el, values, label) {
+  values.forEach(v => {
+    const o = document.createElement("option");
+    o.value = v; o.textContent = label ? label(v) : v;
+    el.appendChild(o);
+  });
+}
+
+function streetName(loc) {
+  return String(loc || "").toUpperCase().replace(/^\\d+\\s+/, "").trim();
+}
+
+function init() {
+  fillSelect($("fCat"), CATS.filter(c => INC.some(r => r[c])), c => c.replace("cat_",""));
+  fillSelect($("fPlace"), PLACES.filter(p => INC.some(r => r[p])), p => p.replace("place_",""));
+  fillSelect($("fDiv"), uniq(INC.map(r => r.CMPD_PATROL_DIVISION)));
+
+  const dates = INC.map(r => r.DATE_REPORTED).filter(Boolean).sort();
+  if (dates.length) {
+    $("fFrom").value = dates[0];
+    $("fTo").value = dates[dates.length - 1];
+  }
+
+  ["fCat","fPlace","fDiv","fFrom","fTo"].forEach(id => $(id).addEventListener("change", draw));
+  $("reset").addEventListener("click", () => {
+    $("fCat").value = ""; $("fPlace").value = ""; $("fDiv").value = "";
+    if (dates.length) { $("fFrom").value = dates[0]; $("fTo").value = dates[dates.length-1]; }
+    draw();
+  });
+
+  draw();
+}
+
+function filtered() {
+  const cat = $("fCat").value, place = $("fPlace").value, div = $("fDiv").value;
+  const from = $("fFrom").value, to = $("fTo").value;
+  return INC.filter(r => {
+    if (cat && !r[cat]) return false;
+    if (place && !r[place]) return false;
+    if (div && r.CMPD_PATROL_DIVISION !== div) return false;
+    if (from && r.DATE_REPORTED < from) return false;
+    if (to && r.DATE_REPORTED > to) return false;
+    return true;
+  });
+}
+
+function countBy(rows, keyFn) {
+  const m = new Map();
+  rows.forEach(r => { const k = keyFn(r); if (k !== "" && k !== null) m.set(k, (m.get(k)||0)+1); });
+  return m;
+}
+
+function draw() {
+  const rows = filtered();
+
+  $("kCount").textContent = rows.length.toLocaleString();
+
+  const catCounts = CATS.map(c => [c.replace("cat_",""), rows.filter(r => r[c]).length])
+                        .filter(x => x[1] > 0).sort((a,b) => b[1]-a[1]);
+  $("kTopCat").textContent = catCounts.length ? catCounts[0][0] : "–";
+
+  const streets = [...countBy(rows, r => streetName(r.LOCATION)).entries()]
+                  .sort((a,b) => b[1]-a[1]);
+  $("kTopStreet").textContent = streets.length ? streets[0][0] : "–";
+
+  const open = rows.filter(r => String(r.CLEARANCE_STATUS).toLowerCase().includes("open")).length;
+  $("kOpen").textContent = rows.length ? Math.round(100*open/rows.length) + "%" : "–";
+
+  const months = [...countBy(rows, r => r.DATE_REPORTED.slice(0,7)).entries()].sort();
+  Plotly.react("cMonth", [{
+    x: months.map(m => m[0]), y: months.map(m => m[1]),
+    type: "scatter", mode: "lines+markers", line: {color:"#1F3864"}, fill: "tozeroy",
+    fillcolor: "rgba(31,56,100,.12)", name: "Incidents"
+  }], {margin:{t:10,r:20,b:60,l:60}, xaxis:{type:"category"}}, {responsive:true});
+
+  const hourCounts = new Map();
+  rows.forEach(r => {
+    const d = new Date(r.DATE_REPORTED);
+    if (!isNaN(d)) hourCounts.set(d.getHours(), (hourCounts.get(d.getHours())||0)+1);
+  });
+  Plotly.react("cHour", [{
+    x: [...Array(24).keys()], y: [...Array(24).keys()].map(h => hourCounts.get(h)||0),
+    type: "bar", marker: {color:"#D35400"}, name: "Incidents"
+  }], {margin:{t:10,r:20,b:50,l:60}, xaxis:{title:"Hour"}, yaxis:{title:"Incidents"}}, {responsive:true});
+
+  const topStreets = streets.slice(0, 15).reverse();
+  Plotly.react("cStreet", [{
+    x: topStreets.map(s => s[1]), y: topStreets.map(s => s[0]),
+    type: "bar", orientation: "h", marker: {color:"#8E44AD"}, name: "Incidents"
+  }], {margin:{t:10,r:20,b:50,l:180}, xaxis:{title:"Incidents"}}, {responsive:true});
+
+  Plotly.react("cCat", [{
+    x: catCounts.map(c => c[1]), y: catCounts.map(c => c[0]),
+    type: "bar", orientation: "h", marker: {color:"#2E7D32"}, name: "Incidents"
+  }], {margin:{t:10,r:20,b:50,l:150}, xaxis:{title:"Incidents"}}, {responsive:true});
+
+  const pts = rows.filter(r => r.LATITUDE_PUBLIC && r.LONGITUDE_PUBLIC);
+  Plotly.react("map", [{
+    lat: pts.map(r => r.LATITUDE_PUBLIC), lon: pts.map(r => r.LONGITUDE_PUBLIC),
+    type: "scattermap", mode: "markers",
+    marker: {size: 4, opacity: 0.45, color: "#C0392B"},
+    text: pts.map(r => (r.HIGHEST_NIBRS_DESCRIPTION||"") + "<br>" + (r.LOCATION||"")),
+    hoverinfo: "text", name: "Incidents"
+  }], {
+    margin: {l:0,r:0,t:0,b:0},
+    map: {style: "carto-positron", center: {lat: 35.2271, lon: -80.8431}, zoom: 10}
+  }, {responsive:true});
+
+  drawHomicides();
+}
+
+function drawHomicides() {
+  if (!HOM.length) return;
+
+  const wg = countBy(HOM, r => r.weapon_group);
+  const wgArr = [...wg.entries()].sort((a,b) => b[1]-a[1]);
+  Plotly.react("cWeapon", [{
+    x: wgArr.map(x => x[0]), y: wgArr.map(x => x[1]),
+    type: "bar", marker: {color:"#C0392B"}, name: "Homicides"
+  }], {margin:{t:10,r:20,b:50,l:60}, yaxis:{title:"Homicides"}}, {responsive:true});
+
+  const cl = countBy(HOM, r => r.CLEARANCE_STATUS);
+  const clArr = [...cl.entries()].sort((a,b) => b[1]-a[1]);
+  Plotly.react("cClear", [{
+    x: clArr.map(x => x[0]), y: clArr.map(x => x[1]),
+    type: "bar", marker: {color:"#1F3864"}, name: "Homicides"
+  }], {margin:{t:10,r:20,b:90,l:60}, yaxis:{title:"Homicides"}}, {responsive:true});
+
+  const years = [...new Set(HOM.map(r => String(r.DATE_REPORTED).slice(0,4)).filter(Boolean))].sort();
+  const total = years.map(y => HOM.filter(r => String(r.DATE_REPORTED).slice(0,4) === y).length);
+  const ipv = years.map(y => HOM.filter(r => String(r.DATE_REPORTED).slice(0,4) === y &&
+                                            String(r.IPV).toUpperCase() === "YES").length);
+  Plotly.react("cHomYear", [
+    {x: years, y: total, type: "bar", name: "All homicides", marker: {color:"#1F3864"}},
+    {x: years, y: ipv, type: "bar", name: "Intimate-partner", marker: {color:"#C0392B"}}
+  ], {barmode: "group", margin:{t:10,r:20,b:50,l:60}, yaxis:{title:"Homicides"}}, {responsive:true});
+}
+
+init();
+</script>
+</body>
+</html>
+"""
 
 
 def main():
-    summary = HERE / "analysis_summary.csv"
-    if not summary.exists():
-        raise SystemExit("analysis_summary.csv not found. Run analyze.py first.")
-
-    s = pd.read_csv(summary)
-    s["year"] = s["year"].astype(str)
-
     inc = load_incidents()
+    if inc is None:
+        raise SystemExit("incidents_tagged.csv not found. Run fetch_incidents.py then tags.py.")
 
-    fig = make_subplots(
-        rows=3, cols=2,
-        subplot_titles=(
-            "Violent crime, CMPD jurisdiction", "Year-over-year change",
-            "Offense breakdown", "Incidents by month",
-            "Top streets", "Incidents by hour of day",
-        ),
-        vertical_spacing=0.09,
-    )
+    hom = load_homicides()
+    print(f"Incidents: {len(inc):,}  Homicides: {len(hom) if hom is not None else 0:,}")
 
-    fig.add_trace(go.Bar(x=s["year"], y=s["violent_count"], name="Violent offenses",
-                         marker_color="#1F3864"), row=1, col=1)
-    fig.add_trace(go.Scatter(x=s["year"], y=s["yoy_pct"], name="YoY %",
-                             mode="lines+markers", line=dict(color="#C0392B")),
-                  row=1, col=2)
+    html = TEMPLATE.replace("__INC__", json.dumps(build_rows(inc), default=str))
+    html = html.replace("__HOM__", json.dumps(build_homicide_rows(hom), default=str))
 
-    detail = HERE / "analysis_detail.csv"
-    if detail.exists():
-        d = pd.read_csv(detail)
-        d["year"] = d["year"].astype(str)
-        for offense, grp in d.groupby("offense"):
-            fig.add_trace(go.Bar(x=grp["year"], y=grp["count"], name=str(offense)),
-                          row=2, col=1)
-
-    if inc is not None and "DATE_REPORTED" in inc.columns:
-        m = inc.groupby(inc["DATE_REPORTED"].dt.month).size().reset_index(name="count")
-        m.columns = ["month", "count"]
-        fig.add_trace(go.Scatter(x=m["month"], y=m["count"], mode="lines+markers",
-                                 name="Incidents by month", line=dict(color="#2E7D32")),
-                      row=2, col=2)
-
-        h = inc.groupby(inc["DATE_REPORTED"].dt.hour).size().reset_index(name="count")
-        h.columns = ["hour", "count"]
-        fig.add_trace(go.Bar(x=h["hour"], y=h["count"], name="By hour",
-                             marker_color="#D35400"), row=3, col=2)
-
-    if inc is not None:
-        streets = top_streets(inc)
-        if not streets.empty:
-            fig.add_trace(go.Bar(
-                x=streets["incidents"], y=streets["street"], orientation="h",
-                name="Top streets", marker_color="#8E44AD",
-            ), row=3, col=1)
-
-    fig.update_layout(
-        title="Charlotte Crime Uncovered",
-        height=1300,
-        template="plotly_white",
-        barmode="group",
-        legend=dict(orientation="h", y=-0.08),
-    )
-    fig.update_yaxes(autorange="reversed", row=3, col=1)
-
-    parts = [fig.to_html(include_plotlyjs="cdn", full_html=True)]
-
-    if inc is not None:
-        mfig = make_map(inc)
-        if mfig is not None:
-            parts.append(mfig.to_html(include_plotlyjs=False, full_html=False))
-
-    OUT.write_text("\n".join(parts), encoding="utf-8")
-    print(f"Wrote {OUT.name}")
-
-    if inc is not None:
-        streets = top_streets(inc)
-        blocks = block_hotspots(inc)
-        if not streets.empty:
-            print("\nTop streets:")
-            print(streets.head(10).to_string(index=False))
-        if not blocks.empty:
-            print("\nTop addresses (block level):")
-            print(blocks.head(10).to_string(index=False))
+    OUT.write_text(html, encoding="utf-8")
+    print(f"Wrote {OUT.name} ({OUT.stat().st_size/1e6:.1f} MB)")
 
 
 if __name__ == "__main__":
     main()
- 
