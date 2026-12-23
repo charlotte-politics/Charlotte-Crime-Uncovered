@@ -99,35 +99,51 @@ def fetch_context():
     print(f"  Wrote npa_context.csv ({len(merged)} neighborhoods, {merged.shape[1]-1} variables)")
 
 
-def fetch_311(since):
+def fetch_311(since, top=25):
     print("\n311 service requests...")
     fields = get_json(S311)["fields"]
     names = {f["name"].upper(): f["name"] for f in fields}
-    npa = names.get("NEIGHBORHOOD_PROFILE_AREA") or next(
-        (v for k, v in names.items() if "NPA" in k or "PROFILE_AREA" in k), None)
+    npa = names.get("NEIGHBORHOOD_PROFILE_AREA")
     typ = names.get("REQUEST_TYPE")
     date = names.get("RECEIVED_DATE")
     oid = names.get("OBJECTID", "OBJECTID")
-    print(f"  fields: npa={npa}, type={typ}, date={date}")
     if not (npa and typ and date):
         print("  Could not pick fields: " + ", ".join(f["name"] for f in fields))
         return
+    when = f"{date} >= timestamp '{since} 00:00:00'"
     stats = json.dumps([{"statisticType": "count", "onStatisticField": oid,
                          "outStatisticFieldName": "n"}])
-    df = query_all(S311,
-                   where=f"{date} >= timestamp '{since} 00:00:00'",
-                   outFields=f"{npa},{typ}",
-                   groupByFieldsForStatistics=f"{npa},{typ}",
-                   outStatistics=stats,
-                   orderByFields=f"{npa},{typ}")
-    if df.empty:
-        print("  No 311 rows returned.")
-        return
-    df = df.rename(columns={npa: "NPA", typ: "Type", "n": "Count"})
-    df = df[["NPA", "Type", "Count"]].dropna(subset=["NPA"])
-    print("  sample NPA values:", df["NPA"].astype(str).drop_duplicates().head(6).tolist())
-    df.to_csv(HERE / "npa_311.csv", index=False)
-    print(f"  Wrote npa_311.csv: {len(df)} NPA/type rows, {int(df['Count'].sum()):,} requests since {since}")
+
+    def grouped(where, group):
+        payload = get_json(S311 + "/query", where=where, outFields=group,
+                           groupByFieldsForStatistics=group, outStatistics=stats,
+                           returnGeometry="false")
+        rows = [f["attributes"] for f in payload.get("features", [])]
+        if payload.get("exceededTransferLimit"):
+            print("    (hit the server row limit)")
+        return pd.DataFrame(rows)
+
+    types = grouped(when, typ).dropna(subset=[typ]).sort_values("n", ascending=False)
+    top_types = types[typ].head(top).tolist()
+    print(f"  {len(types)} request types since {since}; using the top {len(top_types)}")
+
+    parts = []
+    for i, t in enumerate(top_types, 1):
+        safe = str(t).replace("'", "''")
+        df = grouped(f"{when} AND {typ} = '{safe}'", npa)
+        df = df.rename(columns={npa: "NPA", "n": "Count"})
+        df["Type"] = t
+        parts.append(df[["NPA", "Type", "Count"]])
+        print(f"  [{i}/{len(top_types)}] {t}: {len(df)} neighborhoods")
+
+    totals = grouped(when, npa).rename(columns={npa: "NPA", "n": "Total"})
+    out = pd.concat(parts, ignore_index=True).dropna(subset=["NPA"])
+    listed = out.groupby("NPA")["Count"].sum()
+    totals["Count"] = totals["Total"] - totals["NPA"].map(listed).fillna(0)
+    totals = totals[totals["Count"] > 0].assign(Type="All other types")
+    out = pd.concat([out, totals[["NPA", "Type", "Count"]]], ignore_index=True)
+    out.to_csv(HERE / "npa_311.csv", index=False)
+    print(f"  Wrote npa_311.csv: {int(out['Count'].sum()):,} requests since {since}")
 
 
 def find_services():
