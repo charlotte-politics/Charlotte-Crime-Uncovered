@@ -57,7 +57,6 @@ the failed steps at the end.
 kept. The overlay scripts never change `dashboard.html`.
 
 ## Files
-
 ### Downloads
 
 | File | What it does | Writes |
