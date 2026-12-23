@@ -19,6 +19,14 @@ from pathlib import Path
 
 HERE = Path(__file__).parent
 
+OPEN_PAGES = [
+    "dashboard.html",
+    "dashboard_race.html",
+    "dashboard_click.html",
+    "dashboard_full.html",
+    "watch.html",
+]
+
 # (script, required input file, kind, must-not-have-failed, extra args builder)
 STEPS = [
     ("fetch_violent.py",      None,                   "fetch", None,           lambda a: []),
@@ -86,11 +94,14 @@ def main():
         print("Failed steps:", ", ".join(failed), flush=True)
 
     if not args.no_open:
-        for name in ("dashboard_full.html", "watch.html"):
+        for name in OPEN_PAGES:
             p = HERE / name
             if p.exists():
                 os.startfile(p)
-                print("opened", name, flush=True)
+                print(f"opened  {name}", flush=True)
+                time.sleep(0.5)
+            else:
+                print(f"missing {name} (not built)", flush=True)
 
     if failed:
         sys.exit(1)
